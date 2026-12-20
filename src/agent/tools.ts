@@ -637,8 +637,9 @@ export function buildTools(cfg: Config, store: MemoryStore, askUser?: AskUserFn,
           const ids = procs.list().map((p) => `#${p.id}`).join(", ") || "(none running)";
           return `no run_bash process with id ${n}. Running ids: ${ids}. (kill_bash takes the run_bash id from list_bash, NOT an OS PID — to kill an OS PID use run_bash "kill ${n}".)`;
         }
+        const wasKilling = !!info.killing;
         procs.kill(n);
-        return `signaled process #${n} (${info.command}) — ${info.killing ? "SIGKILL (was already stopping)" : "SIGTERM"}`;
+        return `signaled process #${n} (${info.command}) — ${wasKilling ? "SIGKILL (was already stopping)" : "SIGTERM"}`;
       },
     });
 

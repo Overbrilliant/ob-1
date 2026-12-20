@@ -5,7 +5,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { callModel, isRetryable, type Message, type ContentBlock, type ToolDef, type Usage, type SystemBlock } from "../providers/gateway.ts";
 import { modelSpec, isRouterModel, supportsEffort } from "../providers/models.ts";
-import { isDestructiveCall, normalizeToolOutput, toolCallChangesWorkspace, toolCallWritesFiles, toolCallMutates, toolResultContent, type Tool, type ReadCache } from "./tools.ts";
+import { buildTools, isDestructiveCall, normalizeToolOutput, toolCallChangesWorkspace, toolCallWritesFiles, toolCallMutates, toolResultContent, type Tool, type ReadCache } from "./tools.ts";
+import type { ProcRegistry } from "./procs.ts";
 import { classifyIntent } from "../safety/bash-validation.ts";
 import { recoveryHint } from "./recovery.ts";
 import { evaluatePolicy, type PolicyRule } from "../safety/policy.ts";
@@ -87,6 +88,10 @@ export interface TurnDeps {
   /** When true, Solo is offered the `spawn_write_subagents` tool — parallel EDITS in isolated worktrees
    *  (set from OB1_SUBAGENTS_WRITE). High-risk, default off; suppressed on apply turns. */
   canSpawnWrite?: boolean;
+  /** Build a fresh tool map scoped to a given cwd (e.g. an isolated worktree for write-subagents). */
+  mkTools?: (cwd: string) => Map<string, Tool>;
+  /** Process registry for reaping background procs launched inside throwaway subagent worktrees. */
+  procs?: ProcRegistry;
   /** Verified escalation (set from cfg.escalation; default on). When true, a turn whose auto-verify
    *  self-fix loop STILL fails after autofixMax rounds returns { escalate } instead of just leaving the
    *  changes — the dispatcher then hands it to Fusion best-of-N. The SIGNAL decides (no LLM router, no
@@ -221,7 +226,8 @@ async function handleSpawnWrite(input: any, deps: TurnDeps): Promise<string> {
     .filter((a: WriteAssignment) => a.task && a.files.length);
   if (assignments.length === 0) return "spawn_write_subagents: each sub-task needs a `task` and a non-empty `files` lane.";
   deps.log(c.cyan(`  ⇉ ${assignments.length} write-subagents in isolated worktrees…`) + c.dim(" (disjoint files · merge is gated)"));
-  const r = await runWriteSubagents({ assignments, cfg: deps.cfg, tools: deps.tools, onEvent: deps.onWorkerEvent, signal: deps.signal, _run: deps._runWorker });
+  const mkTools = deps.mkTools ?? ((cwd: string) => buildTools({ ...deps.cfg, cwd }, deps.store, undefined, deps.procs));
+  const r = await runWriteSubagents({ assignments, cfg: deps.cfg, tools: deps.tools, mkTools, procs: deps.procs, onEvent: deps.onWorkerEvent, signal: deps.signal, _run: deps._runWorker });
   if (!r.ok) {
     const where = r.conflicts.map((cf) => `${cf.file} (${cf.labels.join(" + ")})`).join(", ");
     deps.log(c.yellow(`  ⇇ write-subagents aborted: ${r.reason}`));
@@ -600,7 +606,7 @@ export async function runTurn(userInput: string, history: Message[], deps: TurnD
   if (quality) addVolatile(renderTaskQualityContract(quality.ledger.profile, qualityMode));
   if (deps.canSpawn)
     addStable("Subagents are ON: you have the `spawn_subagents` tool. For a big task that splits into INDEPENDENT parts (investigate several files/areas, research several options, audit several modules), call it with one self-contained sub-task per part to run them in parallel and get each one's findings; then synthesize and act yourself. Don't use it for small, serial, or interdependent work.");
-  if (deps.canSpawnWrite)
+  if (deps.canSpawnWrite && !cfg.planMode)
     addStable("Write-subagents are ON: you have the `spawn_write_subagents` tool for editing tasks that split into parts touching DISJOINT files. Assign each agent an explicit, non-overlapping `files` lane; they edit in isolated worktrees and the merge is approval-gated. Any file overlap aborts the batch. Prefer editing yourself for small or interdependent changes.");
   if (tools.has("update_tasks"))
     addStable("For a longer task with several distinct steps, keep a visible task list with `update_tasks`: create it up front with the planned steps (status \"pending\"), mark the step you're starting \"in_progress\" (a single one at a time), and flip each to \"completed\" the moment it's done. Always pass the FULL list (it replaces the previous one); clear it with an empty `tasks` array when the whole task is finished. Skip it for simple one- or two-step tasks.");
@@ -648,7 +654,7 @@ export async function runTurn(userInput: string, history: Message[], deps: TurnD
     // Recompute each step so tools activated mid-turn (e.g. via load_mcp_tool) become available.
     const toolDefs: ToolDef[] = [...tools.values()].map((t) => t.def);
     if (deps.canSpawn) toolDefs.push(SPAWN_TOOL);        // parallel subagents: Solo-only, advertised only when cfg.subagents on
-    if (deps.canSpawnWrite) toolDefs.push(SPAWN_WRITE_TOOL); // parallel write-subagents: opt-in (OB1_SUBAGENTS_WRITE)
+    if (deps.canSpawnWrite && !cfg.planMode) toolDefs.push(SPAWN_WRITE_TOOL); // parallel write-subagents: opt-in (OB1_SUBAGENTS_WRITE), blocked in Plan mode
     let resp;
     let streamed = false;
     // Even spacing: one blank line before this response block, emitted on the FIRST output (reasoning or
@@ -863,9 +869,16 @@ export async function runTurn(userInput: string, history: Message[], deps: TurnD
         continue;
       }
       if (tu.name === "spawn_write_subagents" && deps.canSpawnWrite) {
+        if (cfg.planMode) {
+          log(c.yellow("  ⛔ spawn_write_subagents blocked (Plan mode is read-only)"));
+          quality?.recordTool(tu.name, tu.input, false, "Blocked: Plan mode is read-only", false); quality?.save();
+          results.push({ type: "tool_result", tool_use_id: tu.id, content: "Blocked: Plan mode is read-only. User must /act to allow this.", is_error: true });
+          continue;
+        }
         log(c.gray(`  → ${describe(tu.name, tu.input)}`));
         try {
           const out = await handleSpawnWrite(tu.input, deps);
+          callCounts.clear(); // write-subagents may have changed workspace files → allow fresh read/verify calls
           quality?.recordTool(tu.name, tu.input, true, out, true); quality?.save();
           results.push({ type: "tool_result", tool_use_id: tu.id, content: out });
         } catch (e) {
@@ -998,6 +1011,9 @@ export async function runTurn(userInput: string, history: Message[], deps: TurnD
         if (pre.feedback) log(c.dim(`  ⎇ hook: ${pre.feedback.split("\n")[0].slice(0, 160)}`));
       }
       log(c.gray(`  → ${describe(tu.name, tu.input)}`));
+      // A mutating call can change files/processes/state, so subsequent identical read/verify/check calls
+      // can legitimately produce different results — reset the read-only identical-call loop-breaker.
+      if (mutatingCall) callCounts.clear();
       try {
         const { text, images } = normalizeToolOutput(await tool.run(tu.input, { signal: deps.signal }));
         let out = text;
