@@ -146,12 +146,24 @@ const store = {} as any;
   const listed = text(await tools.get("list_bash")!.run({}));
   check("list_bash shows the running process + its buffered output", listed.includes("READY-URL") && /#\d+/.test(listed));
 
-  // the agent kills it by id → it deregisters (footer clears)
+  // the agent kills it by id → first call reports SIGTERM (not SIGKILL), then it deregisters
   const id = reg.list()[0].id;
   const killed = text(await tools.get("kill_bash")!.run({ id }));
   check("kill_bash signals the process", killed.includes(`#${id}`));
+  check("kill_bash reports SIGTERM on first kill (not SIGKILL)", killed.includes("SIGTERM") && !killed.includes("SIGKILL"));
   for (let i = 0; i < 100 && reg.size > 0; i++) await sleep(20); // exited.then → remove
   check("killed background process deregisters (footer clears)", reg.size === 0);
+
+  // kill_bash called twice on a stuck process → first reports SIGTERM, second reports SIGKILL
+  {
+    const signals: string[] = [];
+    const stuckId = reg.add("stuck-proc", (sig) => signals.push(String(sig ?? "SIGTERM")), 99999, true);
+    const k1 = text(await tools.get("kill_bash")!.run({ id: stuckId }));
+    const k2 = text(await tools.get("kill_bash")!.run({ id: stuckId }));
+    check("kill_bash escalation: 1st reports SIGTERM, 2nd reports SIGKILL",
+      k1.includes("SIGTERM") && !k1.includes("SIGKILL") && k2.includes("SIGKILL") && signals.join(",") === "SIGTERM,SIGKILL");
+    reg.remove(stuckId);
+  }
 
   const unknown = text(await tools.get("kill_bash")!.run({ id: 9999 }));
   check("kill_bash on an unknown id is a friendly no-op", unknown.includes("no run_bash process with id 9999"));

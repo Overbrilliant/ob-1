@@ -318,6 +318,26 @@ const done = (t: string): ModelResponse => ({ stop_reason: "end_turn", content: 
 }
 
 {
+  // Loop-breaker reset: a mutating tool call changes workspace state, so identical read/verify calls
+  // AFTER edits must NOT be falsely blocked after 3 edit→verify cycles.
+  let verifyRuns = 0;
+  const verifyTool: [string, Tool] = ["verify", { def: { name: "verify", description: "", input_schema: { type: "object" } }, mutating: false, run: async () => { verifyRuns++; return verifyRuns < 4 ? "✗ test FAILED" : "✓ all checks passed"; } }];
+  const editTool: [string, Tool] = ["edit_file", { def: { name: "edit_file", description: "", input_schema: { type: "object" } }, mutating: true, run: async () => "edited a.ts" }];
+  const mk = (name: string, input: any, i: number): ModelResponse => ({ stop_reason: "tool_use", content: [{ type: "tool_use", id: `${name}-${i}`, name, input }], usage: { input_tokens: 1, output_tokens: 1 } });
+  const seq = [
+    mk("edit_file", { path: "a.ts" }, 1), mk("verify", { checks: "test" }, 1),
+    mk("edit_file", { path: "a.ts" }, 2), mk("verify", { checks: "test" }, 2),
+    mk("edit_file", { path: "a.ts" }, 3), mk("verify", { checks: "test" }, 3),
+    mk("edit_file", { path: "a.ts" }, 4), mk("verify", { checks: "test" }, 4),
+    done("all green"),
+  ];
+  let n = 0;
+  const logs: string[] = [];
+  await runTurn("fix until tests pass", [], { ...baseDeps, tools: new Map<string, Tool>([verifyTool, editTool]), log: (s) => logs.push(s), _callModel: async () => seq[n++] });
+  check("loop-breaker resets after mutating calls (4 edit→verify cycles all run)", verifyRuns === 4 && !logs.some((s) => s.includes("identical call repeated")), `runs=${verifyRuns}`);
+}
+
+{
   // Fix C (dogfood): a degenerate turn (no tool call, just a tool name in PROSE) is retried once with a
   // nudge instead of silently ending having done nothing. A real answer on the retry finishes cleanly.
   const logs: string[] = [];

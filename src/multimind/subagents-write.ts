@@ -23,6 +23,7 @@ import { runWorker, type WorkerEvent, type WorkerResult } from "./runtime.ts";
 import { createWorktree, isGitRepo, type Worktree } from "./worktree.ts";
 import type { Config } from "../config.ts";
 import type { Tool } from "../agent/tools.ts";
+import type { ProcRegistry } from "../agent/procs.ts";
 
 export interface WriteAssignment { label: string; task: string; files: string[] }
 export interface FileConflict { file: string; labels: string[] }
@@ -79,6 +80,10 @@ export async function runWriteSubagents(opts: {
   assignments: WriteAssignment[];
   cfg: Config;
   tools: Map<string, Tool>;
+  /** Build a fresh tool map scoped to each worktree's cwd (buildTools({ ...cfg, cwd })).
+   *  File/bash tools close over cfg.cwd, so without this they would write to the real workspace! */
+  mkTools?: (cwd: string) => Map<string, Tool>;
+  procs?: ProcRegistry;
   onEvent?: (ev: WorkerEvent) => void;
   signal?: AbortSignal;
   _run?: typeof runWorker;
@@ -107,12 +112,13 @@ export async function runWriteSubagents(opts: {
       if (opts.signal?.aborted) break;
       const wt = mkWt(opts.cfg, a.label);
       worktrees.push(wt);
+      const wtTools = opts.mkTools ? opts.mkTools(wt.path) : opts.tools;
       const res = await run({
         label: a.label,
         task: `${a.task}\n\nYou MAY edit ONLY these files (your assigned lane): ${a.files.join(", ")}. Do not touch any other file.`,
         system: "You are a write-capable subagent in an ISOLATED git worktree. Make the change to your assigned files using your tools, then report what you did — no preamble.",
         cfg: { ...opts.cfg, cwd: wt.path }, // tools operate inside the worktree
-        tools: opts.tools,
+        tools: wtTools,
         onEvent: opts.onEvent, signal: opts.signal,
       });
       results.push(res);
@@ -144,7 +150,10 @@ export async function runWriteSubagents(opts: {
     }
     return { ok: true, conflicts: [], changes, results, totalInputTokens: inTok, totalOutputTokens: outTok };
   } finally {
-    for (const wt of worktrees) wt.cleanup(); // always remove the throwaway worktrees
+    for (const wt of worktrees) {
+      opts.procs?.killByCwd(wt.path);
+      wt.cleanup(); // always remove the throwaway worktrees
+    }
   }
 }
 

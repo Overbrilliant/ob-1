@@ -291,7 +291,7 @@ export async function callOpenAI(opts: CallOpts): Promise<ModelResponse> {
     if (choice.finish_reason) finish = choice.finish_reason;
   }
 
-  const hasTools = toolAcc.some((t) => t.id || t.name);
+  const hasTools = toolAcc.some((t) => t && (t.id || t.name));
   // A held bare-null leading delta: keep it ONLY if it stands alone as the answer (no tool calls) — then
   // it's a legitimate one-word reply. With tool calls it's the proxy's null-content artifact → drop it
   // (never streamed, never stored), which is what produced the stray "None" line in scrollback.
@@ -303,7 +303,7 @@ export async function callOpenAI(opts: CallOpts): Promise<ModelResponse> {
   const content: ContentBlock[] = [];
   if (text) content.push({ type: "text", text });
   for (const tc of toolAcc) {
-    if (!tc.id && !tc.name) continue;
+    if (!tc || (!tc.id && !tc.name)) continue;
     let input: any = {};
     try {
       input = JSON.parse(tc.args || "{}");
@@ -318,7 +318,7 @@ export async function callOpenAI(opts: CallOpts): Promise<ModelResponse> {
   // 0/absent) even though a real answer streamed. Fall back to a local char-based estimate so the meter
   // never reads a misleading 0 — and backfill JUST the output count when the input was reported but the
   // output wasn't (the "10.1k in / 0.0k out" free-route symptom), keeping the provider's real input total.
-  const toolArgsChars = toolAcc.reduce((n, t) => n + t.name.length + t.args.length, 0);
+  const toolArgsChars = toolAcc.reduce((n, t) => n + (t ? t.name.length + t.args.length : 0), 0);
   const producedOutput = text.length > 0 || toolArgsChars > 0;
   if (!usage || (usage.input_tokens === 0 && usage.output_tokens === 0)) {
     usage = estimateUsage(opts, text, toolArgsChars);

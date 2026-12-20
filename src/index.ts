@@ -465,6 +465,8 @@ function turnDeps(overrides?: { canSpawn?: boolean; canSpawnWrite?: boolean; can
     canSpawn: overrides?.canSpawn ?? cfg.subagents,
     // Write-subagents: opt-in via OB1_SUBAGENTS_WRITE, high-risk (parallel edits). Forced off on apply turns.
     canSpawnWrite: overrides?.canSpawnWrite ?? /^(1|true|on)$/i.test(process.env.OB1_SUBAGENTS_WRITE ?? ""),
+    mkTools,
+    procs,
     // Verified escalation: a failed-verification Solo turn returns { escalate } → dispatched to Fusion.
     // Forced FALSE on apply turns (the override below) so an escalated Fusion's apply can't re-escalate —
     // at most ONE escalation per user turn (loop.ts also gates on !planMode).

@@ -92,6 +92,15 @@ export async function* streamSSE(opts: StreamOpts): AsyncGenerator<any> {
         try { yield JSON.parse(payload); } catch { /* skip malformed keep-alive fragments */ }
       }
     }
+    // Flush any remaining decoder state and trailing `data:` line left without a final newline.
+    buffer += decoder.decode();
+    for (const raw of buffer.split("\n")) {
+      const line = raw.trim();
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+      try { yield JSON.parse(payload); } catch { /* skip malformed trailing fragment */ }
+    }
   } finally {
     try { await reader.cancel(); } catch { /* ignore */ }
   }

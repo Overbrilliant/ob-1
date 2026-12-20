@@ -144,6 +144,16 @@ check("describeModel: unknown model does not repeat the id", !describeModel("tot
       { model: "anthropic/claude-sonnet-4.6", choices: [{ delta: { content: "hi" }, finish_reason: "stop" }] },
       { usage: { prompt_tokens: 10339, completion_tokens: 60, prompt_tokens_details: { cached_tokens: 10318, cache_write_tokens: 0 } }, choices: [] },
     ]);
+    // sparse / 1-based tool_calls index (index: 1 with no index: 0) — must not crash on empty hole
+    if (path.includes("sparsetool")) return sse([
+      { choices: [{ delta: { tool_calls: [{ index: 1, id: "call_1", function: { name: "read_file", arguments: '{"path":"a.ts"}' } }] }, finish_reason: "tool_calls" }] },
+    ]);
+    // final SSE event without trailing newline — streamSSE must flush EOF buffer
+    if (path.includes("notrailingnl")) return new Response(
+      `data: ${JSON.stringify({ model: "qwen/qwen3.6-plus", choices: [{ delta: { content: "hello" }, finish_reason: "stop" }] })}\n` +
+      `data: ${JSON.stringify({ usage: { prompt_tokens: 77, completion_tokens: 11 }, choices: [] })}`,
+      { headers: { "content-type": "text/event-stream" } },
+    );
     return sse([
       { model: "qwen/qwen3.6-plus", choices: [{ delta: { content: "hi" }, finish_reason: "stop" }] },
       { usage: { prompt_tokens: 123, completion_tokens: 45 }, choices: [] },
@@ -176,6 +186,17 @@ check("describeModel: unknown model does not repeat the id", !describeModel("tot
   const r4 = await callOpenAI({ ...baseCall, baseUrl: `http://localhost:${server.port}/nulltext`, onText: (d) => { streamed4 += d; } });
   const r4text = r4.content.filter((b) => b.type === "text").map((b: any) => b.text).join("");
   check("callOpenAI: keeps a standalone 'None' answer (no tool calls)", r4text === "None" && streamed4 === "None");
+
+  // sparse tool_calls index (index: 1 without index: 0) — must not crash on sparse hole
+  const r5 = await callOpenAI({ ...baseCall, baseUrl: `http://localhost:${server.port}/sparsetool` });
+  const r5tu = r5.content.find((b) => b.type === "tool_use") as any;
+  check("callOpenAI: handles sparse/1-based tool_calls index without crashing",
+    r5.stop_reason === "tool_use" && r5tu?.id === "call_1" && r5tu?.name === "read_file" && r5tu?.input?.path === "a.ts");
+
+  // trailing SSE data line without final newline — flushed on EOF
+  const r6 = await callOpenAI({ ...baseCall, baseUrl: `http://localhost:${server.port}/notrailingnl` });
+  check("streamSSE/callOpenAI: flushes trailing data line without final newline",
+    r6.usage?.input_tokens === 77 && r6.usage?.output_tokens === 11 && !r6.usage?.estimated);
 
   server.stop(true);
 }
