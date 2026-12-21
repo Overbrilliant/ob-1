@@ -117,78 +117,77 @@ export function htmlToText(raw: string, contentType: string): string {
 /** SSRF guard: is `hostname` a loopback / private / link-local (incl. the 169.254.169.254 cloud-metadata
  *  IP) / internal address? web_fetch refuses these by default so a model or autonomous worker can't read
  *  internal services or instance metadata on a server/CI host. Exported for testing. */
-/** Fold an IPv4-mapped IPv6 address to its embedded IPv4 dotted form. `URL` normalizes `::ffff:127.0.0.1`
- *  to the HEX form `::ffff:7f00:1`, so the IPv4 rules must run against the decoded address — otherwise
- *  loopback / 169.254.169.254 metadata slip past a dotted-only check. Returns null when not v4-mapped. */
-function mappedIpv4(host: string): string | null {
-  const m = host.match(/^::ffff:(.+)$/i);
-  if (!m) return null;
-  const tail = m[1];
-  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(tail)) return tail;   // already dotted
-  const hex = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);          // two 16-bit groups (e.g. 7f00:1)
-  if (!hex) return null;
-  const hi = parseInt(hex[1], 16), lo = parseInt(hex[2], 16);
-  return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+/** True when a dotted-quad IPv4 address is loopback / private / link-local / CGNAT / multicast / reserved. */
+function isBlockedIpv4(ipv4: string): boolean {
+  const m = ipv4.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return true; // fail-closed on malformed embedded IPv4
+  const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]), d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+  if (a === 0 || a === 127) return true;            // this-host / loopback
+  if (a === 10) return true;                        // 10.0.0.0/8
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 100 && b >= 64 && b <= 127) return true;// 100.64.0.0/10 CGNAT (Tailscale/VPN nets)
+  if (a === 192 && b === 168) return true;          // 192.168.0.0/16
+  if (a === 169 && b === 254) return true;          // link-local incl. 169.254.169.254 metadata
+  if (a >= 224) return true;                        // multicast (224/4), reserved (240/4), broadcast
+  return false;
 }
 
-/** Expand an IPv6 address (brackets already stripped, `::` compressed allowed) into its eight 16-bit
- *  hex groups, or null if it isn't parseable IPv6. Used to detect embedded-IPv4 forms. */
-function ipv6Groups(h: string): string[] | null {
-  if (!h.includes(":")) return null;
-  let head = h, tail: string[] = [];
+/** Parse an IPv6 literal (brackets & zone ID already stripped) into its eight 16-bit integer groups,
+ *  or null if invalid. Handles `::` compression, leading zeros, and embedded dotted-quad IPv4 tails
+ *  (e.g. `::ffff:127.0.0.1`, `0:0:0:0:0:ffff:127.0.0.1`, `64:ff9b::169.254.169.254`). */
+function parseIpv6(raw: string): number[] | null {
+  if (!raw.includes(":")) return null;
+  let h = raw;
+  const v4Tail = h.match(/:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4Tail) {
+    const octs = v4Tail.slice(1).map(Number);
+    if (octs.some((n) => n < 0 || n > 255)) return null;
+    const hi = ((octs[0] << 8) | octs[1]).toString(16);
+    const lo = ((octs[2] << 8) | octs[3]).toString(16);
+    h = h.slice(0, v4Tail.index!) + `:${hi}:${lo}`;
+  }
   const dc = h.indexOf("::");
-  if (dc !== -1) { head = h.slice(0, dc); tail = h.slice(dc + 2).split(":").filter(Boolean); }
-  const headParts = head ? head.split(":") : [];
-  const groups = [...headParts];
-  while (groups.length + tail.length < 8) groups.push("0");
-  groups.push(...tail);
-  if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
-  return groups;
-}
-
-/** Embedded IPv4 inside an IPv6 address: v4-MAPPED (`::ffff:7f00:1`) or legacy v4-COMPATIBLE
- *  (`::7f00:1` — what `URL` normalizes `http://[::127.0.0.1]/` to). Both hide loopback/private
- *  addresses from a dotted-quad-only check. Returns dotted form, or null when no embedded v4. */
-function embeddedIpv4(groups: string[]): string | null {
-  const hi = groups.slice(0, 5).join(":"), h6 = groups[5];
-  const low = (parseInt(groups[6], 16) >> 8) & 255, lo2 = parseInt(groups[6], 16) & 255;
-  const lo3 = (parseInt(groups[7], 16) >> 8) & 255, lo4 = parseInt(groups[7], 16) & 255;
-  if (hi === "0:0:0:0:0" && h6 === "ffff") return `${low}.${lo2}.${lo3}.${lo4}`; // ::ffff:a.b.c.d
-  if (hi === "0:0:0:0:0" && h6 === "0") return `${low}.${lo2}.${lo3}.${lo4}`;    // ::a.b.c.d compatible
-  return null;
+  if (dc !== -1 && h.indexOf("::", dc + 2) !== -1) return null; // multiple "::" is invalid
+  let parts: string[];
+  if (dc !== -1) {
+    const left = h.slice(0, dc) ? h.slice(0, dc).split(":") : [];
+    const right = h.slice(dc + 2) ? h.slice(dc + 2).split(":") : [];
+    const fill = 8 - left.length - right.length;
+    if (fill < 1) return null;
+    parts = [...left, ...Array<string>(fill).fill("0"), ...right];
+  } else {
+    parts = h.split(":");
+  }
+  if (parts.length !== 8 || !parts.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  return parts.map((g) => Number.parseInt(g, 16));
 }
 
 export function isBlockedHost(hostname: string): boolean {
-  // Strip IPv6 brackets and a trailing FQDN dot (`localhost.` is the same host as `localhost`).
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  // Strip IPv6 brackets, any zone ID (`%eth0` / `%25eth0`), and trailing FQDN dots (`localhost.`).
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/%.*$/, "").replace(/\.+$/, "");
   if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
-  if (h === "::1" || h === "::" || h === "0.0.0.0") return true;
-  let ipv4: string | null = mappedIpv4(h);
-  if (!ipv4 && /^\d{1,3}(\.\d{1,3}){3}$/.test(h)) ipv4 = h; // plain dotted-quad host
-  const undecodableMapped = h.startsWith("::ffff:") && !ipv4;
-  const groups = ipv6Groups(h);
-  if (!ipv4 && groups) {
-    ipv4 = embeddedIpv4(groups);
-    // Any compressed/oblique v4-mapped form we can't decode → refuse (defense in depth).
-    if (undecodableMapped) return true;
-  }
-  if (ipv4) {
-    const m = ipv4.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-    if (!m) return true; // embedded form we failed to parse → refuse
-    if (m) {
-      const a = Number(m[1]), b = Number(m[2]);
-      if (a === 0 || a === 127) return true;                  // this-host / loopback
-      if (a === 10) return true;                              // 10.0.0.0/8
-      if (a === 172 && b >= 16 && b <= 31) return true;       // 172.16.0.0/12
-      if (a === 100 && b >= 64 && b <= 127) return true;      // 100.64.0.0/10 CGNAT (Tailscale/VPN nets)
-      if (a === 192 && b === 168) return true;                // 192.168.0.0/16
-      if (a === 169 && b === 254) return true;                // link-local incl. 169.254.169.254 metadata
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return isBlockedIpv4(h);
+  if (h.includes(":")) {
+    const g = parseIpv6(h);
+    if (!g) return true; // malformed/oblique colon-form host → refuse (defense in depth)
+    // All-zero first 96 bits: unspecified (::), loopback (::1), and legacy IPv4-compatible (::a.b.c.d).
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return true;
+    // IPv6 link-local (fe80::/10 = fe80..febf), ULA (fc00::/7 = fc00..fdff), multicast (ff00::/8).
+    if ((g[0] & 0xffc0) === 0xfe80) return true;
+    if ((g[0] & 0xfe00) === 0xfc00) return true;
+    if ((g[0] & 0xff00) === 0xff00) return true;
+    // Embedded IPv4 prefixes: IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96),
+    // and NAT64 well-known prefix (64:ff9b::/96, RFC 6052).
+    const isV4Mapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff;
+    const isV4Translated = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0;
+    const isNat64 = g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    if (isV4Mapped || isV4Translated || isNat64) {
+      const embedded = `${(g[6] >> 8) & 255}.${g[6] & 255}.${(g[7] >> 8) & 255}.${g[7] & 255}`;
+      return isBlockedIpv4(embedded);
     }
+    return false;
   }
-  if (/^(fe80:|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:)/i.test(h)) return true; // IPv6 ULA/link-local
-  // v4-compatible IPv6 with any zero-prefixed form not caught above (e.g. hand-written `::7f00:1`
-  // reached un-normalized) → if it parses as all-zero-prefix IPv6, treat it as the embedded IPv4.
-  if (groups && groups.slice(0, 6).every((g) => Number.parseInt(g, 16) === 0)) return true;
   return false;
 }
 

@@ -4,10 +4,25 @@
 import type { CallOpts, ModelResponse } from "./types.ts";
 import { callOpenAI } from "./openai.ts";
 import { callFree } from "./free/index.ts";
+import { AbortedError } from "./http.ts";
 
 export * from "./types.ts";
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Abort-aware backoff sleep so ESC cancels immediately instead of hanging up to 8s. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new AbortedError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new AbortedError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 /** Exponential backoff with jitter, capped at 8s. */
 function backoff(attempt: number): number {
   return Math.min(8000, 500 * 2 ** attempt) + Math.floor(Math.random() * 250);
@@ -40,13 +55,15 @@ export async function callModel(
   opts: CallOpts,
   _dispatch?: (o: CallOpts) => Promise<ModelResponse>, // injectable for tests; defaults to the real providers
 ): Promise<ModelResponse> {
+  if (!_dispatch && opts.provider !== "free" && String(opts.provider) !== "openai") {
+    throw new Error(`unsupported model provider route: ${String(opts.provider)}`);
+  }
   const dispatch =
     _dispatch ??
     ((o: CallOpts) => {
       // The in-process free-models router does its OWN candidate failover; this outer retry loop stays the
       // backoff layer for full exhaustion (callFree throws an "API 429: …" error → isRetryable → back off).
       if (o.provider === "free") return callFree(o);
-      if (String(o.provider) !== "openai") throw new Error(`unsupported model provider route: ${String(o.provider)}`);
       return callOpenAI(o);
     });
   const max = maxAttempts();
@@ -77,7 +94,7 @@ export async function callModel(
       if (opts.signal?.aborted || !isRetryable(err) || produced || attempt === max) throw err;
       const delayMs = backoff(attempt - 1);
       opts.onRetry?.({ attempt, max, delayMs, error: err.message });
-      await sleep(delayMs);
+      await sleep(delayMs, opts.signal);
     }
   }
   throw lastErr ?? new Error("callModel: exhausted retries"); // unreachable
