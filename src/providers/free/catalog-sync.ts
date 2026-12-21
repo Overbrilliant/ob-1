@@ -72,10 +72,23 @@ async function doSync(force: boolean): Promise<void> {
   } catch {
     return;
   }
-  if (res.status === 304) return;
-  if (!res.ok) return;
+  if (res.status === 304 || !res.ok) {
+    await res.body?.cancel().catch(() => {});
+    return;
+  }
 
-  const bytes = new Uint8Array(await res.arrayBuffer());
+  let bytes: Uint8Array;
+  try {
+    const cl = Number(res.headers.get("content-length"));
+    if (Number.isFinite(cl) && cl > 2 * 1024 * 1024) {
+      await res.body?.cancel().catch(() => {});
+      return;
+    }
+    bytes = new Uint8Array(await res.arrayBuffer());
+  } catch {
+    return;
+  }
+  if (bytes.byteLength > 2 * 1024 * 1024) return;
   if (!verifySignature(bytes, res.headers.get("x-catalog-signature"))) return;
 
   let parsed: unknown;

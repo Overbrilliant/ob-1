@@ -3,7 +3,8 @@
 // (email + password, or Google) there, and the server hands a per-user bearer token back to a one-shot
 // loopback listener the CLI is running. That token is the ONLY credential the open-source CLI ever holds;
 // the real provider keys stay on the server. No passwords are ever typed into the terminal.
-import { writeFileSync, rmSync, mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { ignoredLocalOb1ServerOverride, ob1ServerUrl, globalSettingsDir } from "../config.ts";
 
@@ -26,20 +27,48 @@ export function withSource(url: string, source: string = CLI_SOURCE): string {
 
 export function writeAuthToken(token: string): void {
   const dir = globalSettingsDir();
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(authFile(), JSON.stringify({ token }, null, 2), { mode: 0o600 });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const target = authFile();
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ token }, null, 2), { mode: 0o600 });
+  try { chmodSync(tmp, 0o600); } catch { /* windows */ }
+  renameSync(tmp, target);
 }
 
 export function clearAuthToken(): void {
   try { rmSync(authFile(), { force: true }); } catch { /* nothing to remove */ }
 }
 
+/** Validate a browser launch URL to http(s) with a host, blocking file://, javascript:, or CLI flags. */
+export function validateBrowserUrl(url: string): string | null {
+  try {
+    const u = new URL(url.trim());
+    if ((u.protocol !== "https:" && u.protocol !== "http:") || !u.hostname) return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Build the platform-native argv to open an http(s) URL without invoking a shell (avoids cmd.exe `&` splitting on Windows). */
+export function browserOpenCommand(url: string, platform: NodeJS.Platform = process.platform): string[] | null {
+  const safe = validateBrowserUrl(url);
+  if (!safe) return null;
+  if (platform === "darwin") return ["open", safe];
+  if (platform === "win32") return ["rundll32", "url.dll,FileProtocolHandler", safe];
+  return ["xdg-open", safe];
+}
+
 /** Best-effort: open a URL in the user's browser (never throws). */
 export function openBrowser(url: string): void {
-  const cmd = process.platform === "darwin" ? ["open", url]
-    : process.platform === "win32" ? ["cmd", "/c", "start", "", url]
-    : ["xdg-open", url];
+  const cmd = browserOpenCommand(url);
+  if (!cmd) return;
   try { Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore" }); } catch { /* user opens it manually */ }
+}
+
+export function statesEqual(received: string | null, expected: string): boolean {
+  if (!received || received.length !== expected.length) return false;
+  return timingSafeEqual(Buffer.from(received), Buffer.from(expected));
 }
 
 /** A tiny success/closing page shown in the browser tab after the loopback callback fires. */
@@ -83,14 +112,16 @@ export async function runLogin(opts: { mode?: "signup" | "login"; source?: strin
         const u = new URL(req.url);
         if (u.pathname !== "/callback") return new Response("not found", { status: 404 });
         const token = u.searchParams.get("token");
-        const ok = !!token && u.searchParams.get("state") === state;
-        // Resolve only AFTER this response has had a moment to flush to the browser. Resolving inline lets
-        // the caller stop the server before the bytes are sent, truncating the page (browser shows a
-        // connection error). The small delay guarantees the ✓/✗ page actually renders.
-        setTimeout(() => resolveToken(ok ? token! : null), 200);
+        const ok = !!token && statesEqual(u.searchParams.get("state"), state);
+        // Only resolve on a valid state+token match so a stray/forged loopback hit cannot abort an in-flight login.
+        // Delay 200ms so the success page flushes before the server stops.
+        if (ok) setTimeout(() => resolveToken(token), 200);
         return ok
           ? callbackPage("✓ Connected", "You’re signed in. Go back to your terminal to finish setup — you can close this tab.")
-          : callbackPage("✗ Sign-in didn’t match", "Please re-run <code>ob1 login</code> in your terminal.");
+          : new Response(
+              callbackPage("✗ Sign-in didn’t match", "Please re-run <code>ob1 login</code> in your terminal.").body,
+              { status: 400, headers: { "content-type": "text/html; charset=utf-8" } },
+            );
       },
     });
   } catch (e) {

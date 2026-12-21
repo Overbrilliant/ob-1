@@ -101,7 +101,7 @@ export class StreamableHttpMcpClient extends JsonRpcMcpClient {
     const sid = res.headers.get("mcp-session-id");
     if (sid) this.sessionId = sid;
 
-    if (res.status === 202) return;                 // accepted notification — no body
+    if (res.status === 202) { await res.body?.cancel().catch(() => {}); return; } // accepted notification — no body
     if (!res.ok) throw new Error(`MCP HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
 
     const ctype = res.headers.get("content-type") ?? "";
@@ -167,19 +167,27 @@ export class SseMcpClient extends JsonRpcMcpClient {
     } finally {
       clearTimeout(connectTimer);
     }
-    if (!res.ok || !res.body) { this.close(); throw new Error(`MCP SSE connect ${res.status}`); }
+    if (!res.ok || !res.body) { await res.body?.cancel().catch(() => {}); this.close(); throw new Error(`MCP SSE connect ${res.status}`); }
 
+    const baseOrigin = new URL(this.url).origin;
     try {
       // Resolve once the server names its POST endpoint (its first `event: endpoint`).
       let onEndpoint!: () => void;
-      const endpointReady = new Promise<void>((resolve) => { onEndpoint = resolve; });
+      let onEndpointErr!: (err: Error) => void;
+      const endpointReady = new Promise<void>((resolve, reject) => { onEndpoint = resolve; onEndpointErr = reject; });
 
       // Background reader: dispatches server→client messages for the connection's lifetime.
       (async () => {
         try {
           for await (const e of sseEvents(res.body!, STREAM_IDLE)) {
             if (e.event === "endpoint") {
-              this.endpoint = new URL(e.data, this.url).toString();
+              const resolved = new URL(e.data.trim(), this.url);
+              if (resolved.origin !== baseOrigin) {
+                const err = new Error(`mcp sse: refused cross-origin endpoint "${resolved.origin}" (expected "${baseOrigin}")`);
+                onEndpointErr(err);
+                throw err;
+              }
+              this.endpoint = resolved.toString();
               onEndpoint();
             } else {
               try { this.dispatch(JSON.parse(e.data)); } catch { /* skip malformed */ }
@@ -212,6 +220,7 @@ export class SseMcpClient extends JsonRpcMcpClient {
       signal: AbortSignal.timeout(CONNECT_TIMEOUT),
     });
     // The reply arrives asynchronously on the GET SSE channel; only surface POST-level failures.
+    await res.body?.cancel().catch(() => {});
     if (!res.ok && res.status !== 202) throw new Error(`MCP SSE POST ${res.status}`);
   }
 
