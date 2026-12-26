@@ -118,7 +118,7 @@ export abstract class JsonRpcMcpClient implements McpClient {
 export class StdioMcpClient extends JsonRpcMcpClient {
   readonly name: string;
   private cfg: McpServerConfig;
-  private proc?: Subprocess<"pipe", "pipe", "pipe">;
+  private proc?: Subprocess<"pipe", "pipe", "ignore">;
   private buf = "";
 
   constructor(name: string, cfg: McpServerConfig) {
@@ -133,10 +133,13 @@ export class StdioMcpClient extends JsonRpcMcpClient {
       cmd: [this.cfg.command, ...(this.cfg.args ?? [])],
       stdin: "pipe",
       stdout: "pipe",
-      stderr: "pipe",
+      // Ignore stderr rather than leaving an unread pipe open (chatty servers deadlock once ~64KB fills).
+      stderr: "ignore",
       env: { ...process.env, ...this.cfg.env },
-    }) as Subprocess<"pipe", "pipe", "pipe">;
-    this.readLoop().catch(() => this.failAll(new Error("mcp stdio stream closed")));
+    }) as Subprocess<"pipe", "pipe", "ignore">;
+    this.readLoop()
+      .then(() => this.failAll(new Error("mcp stdio stream closed")))
+      .catch(() => this.failAll(new Error("mcp stdio stream closed")));
     await this.handshake(STDIO_PROTOCOL_VERSION, timeoutMs);
   }
 
@@ -144,7 +147,7 @@ export class StdioMcpClient extends JsonRpcMcpClient {
     if (!this.proc) return;
     const dec = new TextDecoder();
     for await (const chunk of this.proc.stdout) {
-      this.buf += dec.decode(chunk as Uint8Array);
+      this.buf += dec.decode(chunk as Uint8Array, { stream: true });
       let idx: number;
       while ((idx = this.buf.indexOf("\n")) >= 0) {
         const line = this.buf.slice(0, idx).trim();
@@ -152,6 +155,12 @@ export class StdioMcpClient extends JsonRpcMcpClient {
         if (!line) continue;
         try { this.dispatch(JSON.parse(line)); } catch { /* skip malformed line */ }
       }
+    }
+    this.buf += dec.decode();
+    const tail = this.buf.trim();
+    this.buf = "";
+    if (tail) {
+      try { this.dispatch(JSON.parse(tail)); } catch { /* skip malformed line */ }
     }
   }
 
@@ -162,5 +171,6 @@ export class StdioMcpClient extends JsonRpcMcpClient {
 
   close(): void {
     try { this.proc?.kill(); } catch { /* already gone */ }
+    this.failAll(new Error("mcp stdio client closed"));
   }
 }
