@@ -23,6 +23,7 @@ import { runWorker, type WorkerEvent, type WorkerResult } from "./runtime.ts";
 import { createWorktree, isGitRepo, type Worktree } from "./worktree.ts";
 import type { Config } from "../config.ts";
 import type { Tool } from "../agent/tools.ts";
+import type { ProcRegistry } from "../agent/procs.ts";
 
 export interface WriteAssignment { label: string; task: string; files: string[] }
 export interface FileConflict { file: string; labels: string[] }
@@ -73,12 +74,24 @@ export function gitChangedFiles(dir: string): string[] {
     .filter(Boolean).map(norm);
 }
 
+/** Worktrees start from HEAD, so an agent never sees edits that the user did not commit, and applyMerge writes whole
+ *  files. A file in both lists would lose the user's edits without a word: refuse it. (Pure.) */
+export function uncommittedClashes(dirty: string[], files: string[]): FileConflict[] {
+  const mine = new Set(dirty.map(norm));
+  return [...new Set(files.map(norm))].filter((f) => mine.has(f)).map((file) => ({ file, labels: ["uncommitted edits"] }));
+}
+const UNCOMMITTED = "these files have uncommitted edits that the merge would overwrite — commit or stash them first, working tree untouched";
+
 /** Run write-capable subagents in isolated worktrees with full conflict guarding. Returns the proposed
  *  merge (for a gated apply) or a conflict report — it NEVER touches the real working tree itself. */
 export async function runWriteSubagents(opts: {
   assignments: WriteAssignment[];
   cfg: Config;
   tools: Map<string, Tool>;
+  /** Build a fresh tool map scoped to each worktree's cwd (buildTools({ ...cfg, cwd })).
+   *  File/bash tools close over cfg.cwd, so without this they would write to the real workspace! */
+  mkTools?: (cwd: string) => Map<string, Tool>;
+  procs?: ProcRegistry;
   onEvent?: (ev: WorkerEvent) => void;
   signal?: AbortSignal;
   _run?: typeof runWorker;
@@ -94,6 +107,10 @@ export async function runWriteSubagents(opts: {
   // Worktrees need a git repo.
   if (!isGitRepo(opts.cfg.cwd)) return { ok: false, ...empty, reason: "write-subagents need a git repository (worktree isolation)" };
 
+  // Guard 2: before any work, the assigned files must have no uncommitted edits.
+  const unsaved = uncommittedClashes(gitChangedFiles(opts.cfg.cwd), opts.assignments.flatMap((a) => a.files));
+  if (unsaved.length) return { ok: false, ...empty, conflicts: unsaved, reason: UNCOMMITTED };
+
   const run = opts._run ?? runWorker;
   const mkWt = opts._worktree ?? createWorktree;
   const worktrees: Worktree[] = [];
@@ -107,12 +124,13 @@ export async function runWriteSubagents(opts: {
       if (opts.signal?.aborted) break;
       const wt = mkWt(opts.cfg, a.label);
       worktrees.push(wt);
+      const wtTools = opts.mkTools ? opts.mkTools(wt.path) : opts.tools;
       const res = await run({
         label: a.label,
         task: `${a.task}\n\nYou MAY edit ONLY these files (your assigned lane): ${a.files.join(", ")}. Do not touch any other file.`,
         system: "You are a write-capable subagent in an ISOLATED git worktree. Make the change to your assigned files using your tools, then report what you did — no preamble.",
         cfg: { ...opts.cfg, cwd: wt.path }, // tools operate inside the worktree
-        tools: opts.tools,
+        tools: wtTools,
         onEvent: opts.onEvent, signal: opts.signal,
       });
       results.push(res);
@@ -133,6 +151,12 @@ export async function runWriteSubagents(opts: {
       return { ok: false, conflicts: overlap, changes: [], results, reason: "agents changed overlapping files — aborted, working tree untouched", totalInputTokens: inTok, totalOutputTokens: outTok };
     }
 
+    // The same guard for the files that really changed: an agent can leave its lane, and the user can edit meanwhile.
+    const clash = uncommittedClashes(gitChangedFiles(opts.cfg.cwd), [...changedByLabel.values()].flat());
+    if (clash.length) {
+      return { ok: false, conflicts: clash, changes: [], results, reason: UNCOMMITTED, totalInputTokens: inTok, totalOutputTokens: outTok };
+    }
+
     // Clean: gather the proposed changes (read each changed file from its worktree). Disjoint by the
     // checks above, so this is a safe union — applied later through the gated step.
     const changes: WriteChange[] = [];
@@ -144,7 +168,10 @@ export async function runWriteSubagents(opts: {
     }
     return { ok: true, conflicts: [], changes, results, totalInputTokens: inTok, totalOutputTokens: outTok };
   } finally {
-    for (const wt of worktrees) wt.cleanup(); // always remove the throwaway worktrees
+    for (const wt of worktrees) {
+      opts.procs?.killByCwd(wt.path);
+      wt.cleanup(); // always remove the throwaway worktrees
+    }
   }
 }
 

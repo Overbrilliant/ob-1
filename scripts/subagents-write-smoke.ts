@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { partitionConflicts, overlappingChanges, runWriteSubagents, applyMerge, type WriteAssignment } from "../src/multimind/subagents-write.ts";
 import { runTurn, type TurnDeps } from "../src/agent/loop.ts";
+import { buildTools } from "../src/agent/tools.ts";
 import type { WorkerResult, runWorker } from "../src/multimind/runtime.ts";
 import type { ModelResponse } from "../src/providers/types.ts";
 
@@ -120,6 +121,45 @@ check("overlappingChanges is empty for disjoint edits", overlappingChanges(new M
     const tr = await runTurn("split", [], { ...base, cfg: cfg2, canSpawnWrite: false, _runWorker: writer, _callModel: async () => calls[n++] });
     check("gated off: spawn_write_subagents is inert (no write)", !existsSync(join(repo2, "x.txt")) && tr != null);
   }
+  // Plan mode: spawn_write_subagents is blocked (read-only) and never advertises/writes
+  {
+    const repo3 = freshRepo();
+    const cfg3 = { ...cfgFor(repo3), apiKey: "k", provider: "openai", model: "m", baseUrl: "x", planMode: true } as any;
+    let sawSpawnTool = false;
+    let n = 0; const calls = [spawnResp, endResp];
+    await runTurn("split", [], {
+      ...base, cfg: cfg3, canSpawnWrite: true, _runWorker: writer,
+      _callModel: async (o: any) => {
+        if (o.tools?.some((t: any) => t.name === "spawn_write_subagents")) sawSpawnTool = true;
+        return calls[n++];
+      },
+    });
+    check("planMode: spawn_write_subagents is not advertised and writes nothing", !sawSpawnTool && !existsSync(join(repo3, "x.txt")));
+  }
+}
+
+// ── real buildTools isolation: mkTools scopes write_file to the worktree, NOT the real workspace ──
+{
+  const repo = freshRepo();
+  const store = { searchSemantic: async () => [], listFacts: () => [], listRelationships: () => [] } as any;
+  const cfg = { ...cfgFor(repo), sandbox: "off" } as any;
+  const parentTools = buildTools(cfg, store);
+  const mkTools = (cwd: string) => buildTools({ ...cfg, cwd }, store);
+  // Worker invokes its OWN `o.tools.get("write_file")` — exactly what real runWorker does.
+  const toolRunner: typeof runWorker = (async (o: any): Promise<WorkerResult> => {
+    const file = o.label === "A" ? "iso-a.txt" : "iso-b.txt";
+    await o.tools.get("write_file")!.run({ path: file, content: `from-${o.label}\n` });
+    return { label: o.label, text: `wrote ${file}`, inputTokens: 3, outputTokens: 1, ok: true };
+  }) as any;
+  const r = await runWriteSubagents({
+    assignments: [{ label: "A", task: "a", files: ["iso-a.txt"] }, { label: "B", task: "b", files: ["iso-b.txt"] }],
+    cfg, tools: parentTools, mkTools, _run: toolRunner,
+  });
+  check("mkTools isolation: write_file writes to worktree, real workspace untouched before apply",
+    r.ok && r.changes.length === 2 && !existsSync(join(repo, "iso-a.txt")) && !existsSync(join(repo, "iso-b.txt")));
+  const denied = await applyMerge(repo, r.changes, async () => false);
+  check("mkTools isolation: denying applyMerge leaves real workspace clean",
+    denied.length === 0 && !existsSync(join(repo, "iso-a.txt")) && !existsSync(join(repo, "iso-b.txt")));
 }
 
 console.log(fail ? "\nFAIL" : "\nPASS");
