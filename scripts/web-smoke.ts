@@ -127,6 +127,15 @@ check("isBlockedHost: v4-mapped metadata (::ffff:a9fe:a9fe) blocked", isBlockedH
 check("isBlockedHost: FQDN dot (localhost.) blocked", isBlockedHost("localhost."));
 check("isBlockedHost: CGNAT 100.64.0.0/10 blocked, 100.128.0.1 allowed", isBlockedHost("100.64.0.1") && isBlockedHost("100.127.255.255") && !isBlockedHost("100.128.0.1"));
 check("isBlockedHost: public IPv6 still allowed", !isBlockedHost("2606:2800:220:1:248:1893:25c8:1946"));
+// Regression: IPv6 fe80::/10 beyond fe80:, leading-zero/dotted v4-mapped, NAT64, zone IDs, multicast/broadcast.
+check("isBlockedHost: IPv6 link-local full fe80::/10 range blocked", isBlockedHost("[fe80::1]") && isBlockedHost("[fe81::1]") && isBlockedHost("[fe90::1]") && isBlockedHost("[febf::1]"));
+check("isBlockedHost: IPv6 zone ID stripped (fe80::1%eth0, ::1%lo0)", isBlockedHost("fe80::1%eth0") && isBlockedHost("::1%lo0"));
+check("isBlockedHost: expanded leading-zero v4-mapped loopback blocked", isBlockedHost("0000:0000:0000:0000:0000:ffff:7f00:0001"));
+check("isBlockedHost: uncompressed dotted v4-mapped metadata blocked", isBlockedHost("0:0:0:0:0:ffff:169.254.169.254"));
+check("isBlockedHost: NAT64 (64:ff9b::/96) private/metadata blocked, public allowed", isBlockedHost("[64:ff9b::a9fe:a9fe]") && isBlockedHost("[64:ff9b::127.0.0.1]") && !isBlockedHost("[64:ff9b::8.8.8.8]"));
+check("isBlockedHost: v4-translated (::ffff:0:a.b.c.d) loopback blocked", isBlockedHost("::ffff:0:127.0.0.1"));
+check("isBlockedHost: IPv4 multicast/broadcast + IPv6 multicast blocked", isBlockedHost("224.0.0.1") && isBlockedHost("255.255.255.255") && isBlockedHost("ff02::1"));
+check("isBlockedHost: public v4-mapped IPv6 allowed", !isBlockedHost("::ffff:8.8.8.8"));
 
 // --- abort threading (ESC): the turn's AbortSignal cancels an in-flight request, not just the model ---
 // A signal-aware fake fetch: rejects the instant the passed signal aborts (mirrors real fetch), so this

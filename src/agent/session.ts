@@ -1,11 +1,22 @@
 // Session persistence — every conversation is written to <dataDir>/sessions/<id>.json after each turn so
 // it survives exit and can be reopened with /resume. Per-workspace (dataDir is the project's .ob1), so the
 // resume picker is naturally scoped to the project you're in — the same model Claude Code uses.
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { Message } from "../providers/types.ts";
 
 const MAX_SESSIONS = 50; // keep the newest N per workspace; override with OB1_MAX_SESSIONS
+const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/;
+
+function isSafeSessionId(id: string): boolean {
+  return typeof id === "string" && id.length > 0 && id.length <= 128 && SAFE_SESSION_ID.test(id) && !id.includes("..");
+}
+
+function isValidSessionFile(v: unknown): v is SessionFile {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const s = v as Record<string, unknown>;
+  return typeof s.id === "string" && typeof s.updated === "number" && Array.isArray(s.history);
+}
 
 export interface SessionMeta {
   id: string;
@@ -43,10 +54,13 @@ export function deriveTitle(history: Message[]): string {
 
 /** Persist a session (no-op for empty history — nothing worth resuming). Prunes oldest beyond the cap. */
 export function saveSession(dataDir: string, sess: SessionFile): void {
-  if (!sess.history.length) return;
+  if (!sess.history.length || !isSafeSessionId(sess.id)) return;
   const d = dir(dataDir);
   if (!existsSync(d)) mkdirSync(d, { recursive: true });
-  writeFileSync(join(d, `${sess.id}.json`), JSON.stringify(sess));
+  const target = join(d, `${sess.id}.json`);
+  const tmp = join(d, `.${sess.id}.${process.pid}.${Date.now()}.tmp`);
+  writeFileSync(tmp, JSON.stringify(sess));
+  renameSync(tmp, target);
   pruneSessions(d);
 }
 
@@ -70,9 +84,10 @@ export function listSessions(dataDir: string, cwd?: string): SessionMeta[] {
   for (const f of readdirSync(d)) {
     if (!f.endsWith(".json")) continue;
     try {
-      const s = JSON.parse(readFileSync(join(d, f), "utf8")) as SessionFile;
-      if (cwd && s.cwd !== cwd) continue;
-      const { history, ...meta } = s;
+      const parsed: unknown = JSON.parse(readFileSync(join(d, f), "utf8"));
+      if (!isValidSessionFile(parsed)) continue;
+      if (cwd && parsed.cwd !== cwd) continue;
+      const { history, ...meta } = parsed;
       out.push(meta);
     } catch { /* skip a corrupt/partial file */ }
   }
@@ -80,9 +95,13 @@ export function listSessions(dataDir: string, cwd?: string): SessionMeta[] {
 }
 
 export function loadSession(dataDir: string, id: string): SessionFile | null {
+  if (!isSafeSessionId(id)) return null;
   const p = join(dir(dataDir), `${id}.json`);
   if (!existsSync(p)) return null;
-  try { return JSON.parse(readFileSync(p, "utf8")) as SessionFile; } catch { return null; }
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(p, "utf8"));
+    return isValidSessionFile(parsed) ? parsed : null;
+  } catch { return null; }
 }
 
 /** Human-friendly age, e.g. "3m ago", "2h ago", "5d ago". */

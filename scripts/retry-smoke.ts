@@ -80,6 +80,33 @@ try {
     catch (e) { msg = (e as Error).message; }
     check("exhausts MAX_RETRIES then throws the last error", calls === 2 && retries === 1 && /request failed/.test(msg));
   }
+
+  // ── ESC during retry backoff sleep cancels immediately without firing another attempt ──
+  process.env.OB1_MAX_RETRIES = "5";
+  {
+    const ac = new AbortController();
+    let calls = 0;
+    const t0 = performance.now();
+    let errName = "";
+    try {
+      await callModel({
+        ...baseOpts(),
+        signal: ac.signal,
+        onRetry: () => { setTimeout(() => ac.abort(), 20); },
+      }, async () => { calls++; throw new Error("API 503: busy"); });
+    } catch (e) { errName = (e as Error).name; }
+    const elapsed = performance.now() - t0;
+    check("abort during retry backoff rejects immediately as AbortError without a 2nd attempt", errName === "AbortError" && calls === 1 && elapsed < 300);
+  }
+
+  // ── unsupported provider route fails fast instead of retrying ──
+  {
+    let retries = 0, msg = "";
+    const t0 = performance.now();
+    try { await callModel({ ...baseOpts(), provider: "bogus", onRetry: () => retries++ }); }
+    catch (e) { msg = (e as Error).message; }
+    check("unsupported provider route fails fast with 0 retries", /unsupported model provider route/.test(msg) && retries === 0 && performance.now() - t0 < 200);
+  }
 } finally {
   if (savedEnv === undefined) delete process.env.OB1_MAX_RETRIES; else process.env.OB1_MAX_RETRIES = savedEnv;
 }

@@ -74,6 +74,14 @@ export function gitChangedFiles(dir: string): string[] {
     .filter(Boolean).map(norm);
 }
 
+/** Worktrees start from HEAD, so an agent never sees edits that the user did not commit, and applyMerge writes whole
+ *  files. A file in both lists would lose the user's edits without a word: refuse it. (Pure.) */
+export function uncommittedClashes(dirty: string[], files: string[]): FileConflict[] {
+  const mine = new Set(dirty.map(norm));
+  return [...new Set(files.map(norm))].filter((f) => mine.has(f)).map((file) => ({ file, labels: ["uncommitted edits"] }));
+}
+const UNCOMMITTED = "these files have uncommitted edits that the merge would overwrite — commit or stash them first, working tree untouched";
+
 /** Run write-capable subagents in isolated worktrees with full conflict guarding. Returns the proposed
  *  merge (for a gated apply) or a conflict report — it NEVER touches the real working tree itself. */
 export async function runWriteSubagents(opts: {
@@ -98,6 +106,10 @@ export async function runWriteSubagents(opts: {
 
   // Worktrees need a git repo.
   if (!isGitRepo(opts.cfg.cwd)) return { ok: false, ...empty, reason: "write-subagents need a git repository (worktree isolation)" };
+
+  // Guard 2: before any work, the assigned files must have no uncommitted edits.
+  const unsaved = uncommittedClashes(gitChangedFiles(opts.cfg.cwd), opts.assignments.flatMap((a) => a.files));
+  if (unsaved.length) return { ok: false, ...empty, conflicts: unsaved, reason: UNCOMMITTED };
 
   const run = opts._run ?? runWorker;
   const mkWt = opts._worktree ?? createWorktree;
@@ -137,6 +149,12 @@ export async function runWriteSubagents(opts: {
     const overlap = overlappingChanges(changedByLabel);
     if (overlap.length) {
       return { ok: false, conflicts: overlap, changes: [], results, reason: "agents changed overlapping files — aborted, working tree untouched", totalInputTokens: inTok, totalOutputTokens: outTok };
+    }
+
+    // The same guard for the files that really changed: an agent can leave its lane, and the user can edit meanwhile.
+    const clash = uncommittedClashes(gitChangedFiles(opts.cfg.cwd), [...changedByLabel.values()].flat());
+    if (clash.length) {
+      return { ok: false, conflicts: clash, changes: [], results, reason: UNCOMMITTED, totalInputTokens: inTok, totalOutputTokens: outTok };
     }
 
     // Clean: gather the proposed changes (read each changed file from its worktree). Disjoint by the
