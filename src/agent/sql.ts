@@ -9,20 +9,112 @@ import { resolve } from "node:path";
 
 export type SqlKind = "read" | "ddl" | "write" | "destructive" | "empty" | "unknown";
 
-/** Strip line/block comments + leading whitespace so the leading keyword is reliable. */
-function stripLeading(sql: string): string {
-  return sql
-    .replace(/\/\*[\s\S]*?\*\//g, " ")          // /* block comments */
-    .replace(/^\s*(--[^\n]*\n)+/g, "")            // leading -- line comments
-    .replace(/--[^\n]*/g, " ")                     // trailing line comments
-    .trim();
+/** Strip SQL comments and blank out string/quoted-identifier payloads ('…', "…", `…`, […]) in a
+ *  single pass so keyword / WHERE detection cannot be spoofed by literals (e.g. `SET note = 'where'`)
+ *  or corrupted by comment markers inside strings (e.g. `SET s = '--' WHERE id = 1`). */
+function maskSql(sql: string): string {
+  let out = "";
+  for (let i = 0; i < sql.length; i++) {
+    const c = sql[i];
+    if (c === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i);
+      out += " ";
+      if (nl === -1) break;
+      i = nl;
+      continue;
+    }
+    if (c === "/" && sql[i + 1] === "*") {
+      const close = sql.indexOf("*/", i + 2);
+      out += " ";
+      if (close === -1) break;
+      i = close + 1;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      const q = c;
+      out += " ";
+      i++;
+      for (; i < sql.length; i++) {
+        if (sql[i] === q) {
+          if (sql[i + 1] === q) { i++; continue; }
+          break;
+        }
+      }
+      out += " ";
+      continue;
+    }
+    if (c === "[") {
+      const close = sql.indexOf("]", i + 1);
+      out += " ";
+      if (close === -1) break;
+      i = close;
+      out += " ";
+      continue;
+    }
+    out += c;
+  }
+  return out.trim();
 }
 
-/** A single statement's leading keyword, upper-cased. */
-function leadingKeyword(sql: string): string {
-  const s = stripLeading(sql);
-  const m = s.match(/^([a-zA-Z]+)/);
+/** A masked statement's leading keyword, upper-cased. */
+function leadingKeyword(masked: string): string {
+  const m = masked.match(/^([a-zA-Z]+)/);
   return m ? m[1].toUpperCase() : "";
+}
+
+/** True when `masked` (comments + literals already blanked) contains a `WHERE` keyword at paren depth 0.
+ *  A `WHERE` inside a subquery `(SELECT ... WHERE ...)` does NOT scope an outer DELETE/UPDATE. */
+function hasTopLevelWhere(masked: string): boolean {
+  let depth = 0;
+  let top = "";
+  for (let i = 0; i < masked.length; i++) {
+    const c = masked[i];
+    if (c === "(") { depth++; top += " "; }
+    else if (c === ")") { depth = Math.max(0, depth - 1); top += " "; }
+    else if (depth === 0) top += c;
+  }
+  return /\bwhere\b/i.test(top);
+}
+
+/** Given a masked statement starting with `WITH`, skip its CTE definitions (`name [(cols)] AS (...) [, ...]`)
+ *  and return the main statement that follows (e.g. `SELECT …`, `DELETE FROM …`, `UPDATE …`). */
+function cteMainStatement(masked: string): string {
+  let i = masked.search(/\bwith\b/i);
+  if (i === -1) return masked;
+  i += 4;
+  const skipWs = () => { while (i < masked.length && /\s/.test(masked[i])) i++; };
+  const skipWord = (re: RegExp): boolean => {
+    skipWs();
+    const m = re.exec(masked.slice(i));
+    if (!m) return false;
+    i += m[0].length;
+    return true;
+  };
+  const skipBalancedParens = (): boolean => {
+    skipWs();
+    if (masked[i] !== "(") return false;
+    let depth = 0;
+    for (; i < masked.length; i++) {
+      if (masked[i] === "(") depth++;
+      else if (masked[i] === ")") { depth--; if (depth === 0) { i++; return true; } }
+    }
+    return false;
+  };
+  skipWord(/^recursive\b/i);
+  for (;;) {
+    skipWs();
+    skipWord(/^(?!as\b)[^\s(,]+/i); // also accented names, and a quoted name that is already masked
+    skipWs();
+    if (masked[i] === "(" && !skipBalancedParens()) return "";
+    if (!skipWord(/^as\b/i)) return "";
+    skipWord(/^not\b/i);
+    skipWord(/^materialized\b/i);
+    if (!skipBalancedParens()) return "";
+    skipWs();
+    if (masked[i] === ",") { i++; continue; }
+    break;
+  }
+  return masked.slice(i).trim();
 }
 
 /** Split a script into its individual statements on `;`, IGNORING semicolons inside string literals
@@ -42,13 +134,17 @@ function splitStatements(sql: string): string[] {
       const close = sql.indexOf("*/", i + 2); const end = close === -1 ? sql.length : close + 2;
       cur += sql.slice(i, end); i = end - 1; continue;
     }
-    if (c === "'" || c === '"') {                          // string literal (handles '' / "" escapes)
+    if (c === "'" || c === '"' || c === "`") {             // string / quoted-identifier literal ('' / "" / `` escapes)
       const q = c; cur += c; i++;
       for (; i < sql.length; i++) {
         cur += sql[i];
         if (sql[i] === q) { if (sql[i + 1] === q) { cur += sql[++i]; continue; } break; }
       }
       continue;
+    }
+    if (c === "[") {                                       // [bracket-quoted identifier]
+      const close = sql.indexOf("]", i + 1); const end = close === -1 ? sql.length : close + 1;
+      cur += sql.slice(i, end); i = end - 1; continue;
     }
     if (c === ";") { if (cur.trim()) out.push(cur); cur = ""; continue; }
     cur += c;
@@ -57,27 +153,40 @@ function splitStatements(sql: string): string[] {
   return out;
 }
 
-/** A DELETE/UPDATE is "destructive" only when it has NO WHERE clause (whole-table mutation). With a
- *  WHERE it's an ordinary, gated write. Operates on ONE statement. */
-function unscopedMutation(stmt: string): boolean {
-  const s = stripLeading(stmt);
-  if (!/^\s*(delete|update)\b/i.test(s)) return false;
-  return !/\bwhere\b/i.test(s);
+/** A DELETE/UPDATE is "destructive" only when it has NO top-level WHERE clause (whole-table mutation).
+ *  Operates on ONE masked statement (comments and literals already stripped). */
+function unscopedMutation(masked: string): boolean {
+  if (!/^\s*(delete|update)\b/i.test(masked)) return false;
+  return !hasTopLevelWhere(masked);
+}
+
+/** Classify a SINGLE masked statement for the safety gate. */
+function classifyMasked(s: string): SqlKind {
+  if (!s) return "empty";
+  const kw = leadingKeyword(s);
+  if (kw === "SELECT" || kw === "EXPLAIN" || kw === "VALUES") return "read";
+  // PRAGMA read (`PRAGMA table_info(t)`) vs PRAGMA assignment (`PRAGMA journal_mode = WAL`).
+  if (kw === "PRAGMA") return /=/.test(s) ? "write" : "read";
+  // WITH (CTE): classify the main statement AFTER the CTE definitions so an unscoped CTE-wrapped
+  // DELETE/UPDATE (even when the CTE itself has a WHERE) still triggers the destructive gate, and a
+  // string literal inside the CTE cannot misclassify a read.
+  if (kw === "WITH") {
+    const main = cteMainStatement(s);
+    if (main && !/^with\b/i.test(main)) return classifyMasked(main);
+    if (/\b(delete|update)\b/i.test(s)) return "destructive";
+    if (/\b(insert|replace)\b/i.test(s)) return "write";
+    return "unknown";
+  }
+  if (kw === "DROP" || kw === "TRUNCATE") return "destructive";
+  if (kw === "DELETE" || kw === "UPDATE") return unscopedMutation(s) ? "destructive" : "write";
+  if (kw === "CREATE" || kw === "ALTER" || kw === "REINDEX" || kw === "VACUUM" || kw === "ANALYZE" || kw === "ATTACH" || kw === "DETACH") return "ddl";
+  if (kw === "INSERT" || kw === "REPLACE" || kw === "MERGE" || kw === "UPSERT") return "write";
+  return "unknown";
 }
 
 /** Classify a SINGLE statement for the safety gate. */
 function classifyOne(stmt: string): SqlKind {
-  const s = stripLeading(stmt);
-  if (!s) return "empty";
-  const kw = leadingKeyword(s);
-  if (kw === "SELECT" || kw === "PRAGMA" || kw === "EXPLAIN" || kw === "VALUES") return "read";
-  // WITH (CTE) is a read unless the CTE wraps an INSERT/UPDATE/DELETE.
-  if (kw === "WITH") return /\b(insert|update|delete)\b/i.test(s) ? "write" : "read";
-  if (kw === "DROP" || kw === "TRUNCATE") return "destructive";
-  if (kw === "DELETE" || kw === "UPDATE") return unscopedMutation(s) ? "destructive" : "write";
-  if (kw === "CREATE" || kw === "ALTER" || kw === "REINDEX" || kw === "VACUUM" || kw === "ANALYZE") return "ddl";
-  if (kw === "INSERT" || kw === "REPLACE" || kw === "MERGE" || kw === "UPSERT") return "write";
-  return "unknown";
+  return classifyMasked(maskSql(stmt));
 }
 
 /** Severity used to fold a multi-statement script down to ONE kind: a script is as dangerous as its most
@@ -94,10 +203,11 @@ export function classifySql(sql: string): SqlKind {
   return worst;
 }
 
-/** Does this statement need a write (i.e. is NOT a pure read)? Drives the `mutating` approval gate. */
+/** Does this statement need a write (i.e. is NOT a pure read)? Fail-closed: matches runSqlite(), which
+ *  opens the DB read-write for anything other than "read". */
 export function sqlMutates(sql: string): boolean {
   const k = classifySql(sql);
-  return k === "write" || k === "destructive" || k === "ddl";
+  return k !== "read" && k !== "empty";
 }
 
 export interface SqlRunResult { kind: SqlKind; columns: string[]; rows: unknown[][]; changes: number; lastInsertRowid?: number | bigint }

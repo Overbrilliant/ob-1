@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { buildTools, isDestructiveCall, toolCallMutates } from "../src/agent/tools.ts";
-import { classifySql, runSqlite, formatSqlResult } from "../src/agent/sql.ts";
+import { classifySql, sqlMutates, runSqlite, formatSqlResult } from "../src/agent/sql.ts";
 import { SecretStore } from "../src/agent/secrets.ts";
 import { slugifyBranch, buildGhCreateArgs, parsePrChecks, createPr, prChecks } from "../src/agent/pr.ts";
 import { tunnelCommand, extractTunnelUrl, pickProvider } from "../src/agent/expose.ts";
@@ -38,6 +38,18 @@ check("classify scoped write + trailing DROP → destructive", classifySql("UPDA
 check("classify two writes → write", classifySql("INSERT INTO t VALUES (1); UPDATE t SET x=1 WHERE id=1") === "write");
 check("classify ; inside a string literal is not a split", classifySql("INSERT INTO t VALUES ('a;b')") === "write");
 check("classify DROP hidden after a comment line → destructive", classifySql("SELECT 1; -- harmless\nDROP TABLE t") === "destructive");
+// Regression: CTE-wrapped unscoped DELETE/UPDATE, literal/subquery WHERE spoofs, string '--', write PRAGMA, ATTACH.
+check("classify WITH CTE unscoped DELETE → destructive", classifySql("WITH x AS (SELECT 1 FROM t WHERE id=1) DELETE FROM users") === "destructive");
+check("classify WITH CTE unscoped UPDATE → destructive", classifySql("WITH x AS (SELECT 1) UPDATE users SET role='admin'") === "destructive");
+check("classify WITH CTE scoped DELETE → write", classifySql("WITH x AS (SELECT 1) DELETE FROM users WHERE id IN (SELECT 1 FROM x)") === "write");
+check("classify WITH CTE SELECT with 'delete' literal → read", classifySql("WITH x AS (SELECT 'delete' AS op) SELECT * FROM x") === "read");
+check("classify UPDATE with 'where' in string literal (no WHERE) → destructive", classifySql("UPDATE users SET note = 'where am i'") === "destructive");
+check("classify DELETE from quoted 'where' table (no WHERE) → destructive", classifySql('DELETE FROM "where"') === "destructive");
+check("classify UPDATE with WHERE only inside subquery → destructive", classifySql("UPDATE users SET x = (SELECT y FROM other WHERE id = 1)") === "destructive");
+check("classify UPDATE with '--' string before real WHERE → write", classifySql("UPDATE users SET s = '--' WHERE id = 1") === "write");
+check("classify PRAGMA assignment → write", classifySql("PRAGMA journal_mode = WAL") === "write");
+check("classify ATTACH DATABASE → ddl + sqlMutates true", classifySql("ATTACH DATABASE 'other.db' AS other") === "ddl" && sqlMutates("ATTACH DATABASE 'other.db' AS other") === true);
+check("sqlMutates is fail-closed for unknown statements", sqlMutates("SAVEPOINT sp1") === true && sqlMutates("SELECT 1") === false);
 
 // real round-trip against a temp db file
 runSqlite(dir, "app.db", "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)");
