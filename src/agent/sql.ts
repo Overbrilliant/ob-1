@@ -103,7 +103,7 @@ function cteMainStatement(masked: string): string {
   skipWord(/^recursive\b/i);
   for (;;) {
     skipWs();
-    skipWord(/^[a-zA-Z_][a-zA-Z0-9_$]*/);
+    skipWord(/^(?!as\b)[^\s(,]+/i); // also accented names, and a quoted name that is already masked
     skipWs();
     if (masked[i] === "(" && !skipBalancedParens()) return "";
     if (!skipWord(/^as\b/i)) return "";
